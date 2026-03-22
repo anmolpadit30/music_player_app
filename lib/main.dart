@@ -1,11 +1,12 @@
 import 'dart:async';
-// import 'package:audio_service/audio_service.dart';
+import 'package:audio_service/audio_service.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:flutter/material.dart';
 import 'package:on_audio_query/on_audio_query.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 // import 'ext_audio_control.dart';
 import 'folder_selection_screen.dart';
@@ -57,7 +58,8 @@ class _HomeScreenState extends State<HomeScreen> {
   int currentIndex = -1;
   bool isPlaylistSet = false;
 
-  StreamSubscription<int?>? _currentIndexSubscription;
+  // StreamSubscription<int?>? _currentIndexSubscription;
+  StreamSubscription<SequenceState>? _currentIndexSubscription;
 
   Duration position = Duration.zero;
   Duration duration = Duration.zero;
@@ -95,13 +97,31 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     });
 
-    _currentIndexSubscription = player.currentIndexStream.listen((index) {
-      if (index != null && mounted) {
+    // _currentIndexSubscription = player.currentIndexStream.listen((index) {
+    //   if (index != null && mounted) {
+    //     setState(() {
+    //       currentIndex = index;
+    //       currentSong = songs[index];
+    //     _scrollToCurrentSong();
+    //     });
+    //   }
+    // });
+    _currentIndexSubscription = player.sequenceStateStream.listen((
+      sequenceState,
+    ) {
+      final currentSource = sequenceState?.currentSource;
+      final currentItem = currentSource?.tag as MediaItem?;
+
+      if (currentItem != null && mounted) {
         setState(() {
-          currentIndex = index;
-          currentSong = songs[index];
-          _scrollToCurrentSong();
+          currentIndex = int.parse(sequenceState!.currentIndex.toString());
+          // Find the song in your local list that matches the ID in the player
+          currentSong = songs.firstWhere(
+            (s) => s.id.toString() == currentItem.id,
+            orElse: () => songs[currentIndex],
+          );
         });
+        _scrollToCurrentSong();
       }
     });
   }
@@ -158,6 +178,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (!permissionStatus) {
       permissionStatus = await _audioQuery.permissionsRequest();
+    }
+
+    if (await Permission.notification.isDenied) {
+      await Permission.notification.request();
     }
 
     return permissionStatus;
@@ -224,27 +248,45 @@ class _HomeScreenState extends State<HomeScreen> {
           children: songs.map((s) {
             return AudioSource.uri(
               Uri.file(s.data),
+              // The 'tag' is what Android Auto and the Lockscreen display
               tag: MediaItem(
                 id: s.id.toString(),
+                album: s.album ?? "Unknown Album",
                 title: s.title,
-                artist: s.artist,
+                artist: s.artist ?? "Unknown Artist",
+                // Optional: Add artwork URI if you have a path to the thumb
+                // artUri: Uri.parse('file://${s.data}'),
+                duration: Duration(
+                  milliseconds: s.duration ?? 0,
+                ), // Adding this helps hardware sync
+                artUri: Uri.parse("asset:///assets/images/dummy_cover.png"),
               ),
             );
           }).toList(),
         );
+        final mediaItems = songs
+            .map(
+              (s) => MediaItem(
+                id: 'song_${s.id}',
+                album: s.album ?? "Unknown",
+                title: s.title,
+                artist: s.artist ?? "Unknown",
+                duration: Duration(milliseconds: s.duration ?? 0),
+                playable: true,
+              ),
+            )
+            .toList();
+
         await player.setAudioSource(playlist, initialIndex: index);
         isPlaylistSet = true;
       } else {
+        // If playlist is already set, just jump to the correct index
         await player.seek(Duration.zero, index: index);
       }
       player.play();
 
-      setState(() {
-        currentSong = song;
-        currentIndex = index;
-        isPlaying = true;
-      });
-      _scrollToCurrentSong();
+      // Note: We are removing manual setState(currentSong) here
+      // because we will handle it via a Stream in the next step.
     } catch (e) {
       print("Error playing song: $e");
     }
@@ -498,12 +540,48 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<int?> playNext() async {
-    await player.seekToNext();
+    // await player.seekToNext();
+    if (player.hasNext) {
+      await player.seekToNext();
+    }
     return player.currentIndex;
   }
 
   Future<int?> playPrevious() async {
-    await player.seekToPrevious();
+    // await player.seekToPrevious();
+    if (player.hasPrevious) {
+      await player.seekToPrevious();
+    }
     return player.currentIndex;
+  }
+}
+
+class MyAudioHandler extends BaseAudioHandler with QueueHandler {
+  // 1. Tell Android Auto the "Home" screen exists
+  @override
+  Future<List<MediaItem>> getChildren(
+    String parentMediaId, [
+    Map<String, dynamic>? options,
+  ]) async {
+    // "root" is the standard ID that Android Auto asks for first
+    if (parentMediaId == "root") {
+      return [
+        const MediaItem(
+          id: 'library',
+          album: 'Local Music',
+          title: 'All Songs',
+          playable: false, // folder
+        ),
+      ];
+    } else if (parentMediaId == 'library') {
+      // Return the actual songs currently in the queue
+      return queue.value;
+    }
+    return [];
+  }
+
+  @override
+  Future<MediaItem> getRootHints([Map<String, dynamic>? options]) async {
+    return const MediaItem(id: "root", title: 'Root', playable: false);
   }
 }
